@@ -13,6 +13,8 @@ interface `io.github.kontonkara.ryukaze1` at `/io/github/kontonkara/ryukaze`:
 | `SetChargeLimit` | `y` | 10 to 100; charging resumes 10 points below |
 | `SetFanCurve` | `s ay ay` | `cpu` or `gpu`, 6 temperatures, 7 speeds: the curve advanced runs on |
 | `ResetFanCurve` | `s` | back to the configured curve, or the EC's own |
+| `SetFanSensors` | `s` | extra sensor curves for adaptive mode, `[[sensors]]` in TOML as `[[fans.sensors]]` takes them, or empty for none |
+| `ResetFanSensors` | | back to the configured `[[fans.sensors]]` |
 | `SetAdaptiveFans` | `b` | adaptive or stepping in advanced |
 | `SetGpuFanFollowsCpu` | `b` | while adaptive, the GPU fan at least at the CPU curve's speed |
 | `SetAutoCoolerBoost` | `b` | cooler boost by itself when hot |
@@ -49,7 +51,7 @@ it means; `ryukaze --status --json` prints the same dictionary.
 Every setter reads the value back and fails if the EC didn't take it.
 What `SetChargeLimit`, `SetWebcam`, `SetFnKey`, `SetUsbShare`,
 `SetLocalDimming` (and `ToggleLocalDimming`), `SetFanCurve` (and
-`ResetFanCurve`), `SetAdaptiveFans`,
+`ResetFanCurve`), `SetFanSensors` (and `ResetFanSensors`), `SetAdaptiveFans`,
 `SetGpuFanFollowsCpu`, `SetAutoCoolerBoost`, `SetCoolerBoostMarks`,
 `SetNumpadFollowsNumlock`, `SetPowerLight`, `SetPowerLightDgpu`,
 `SetPowerColor`, `SetPowerProfilesSync`, `SetSourceScenario`,

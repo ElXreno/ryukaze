@@ -217,6 +217,26 @@ impl Fans {
         self.adaptive.targets[fan as usize] = None;
     }
 
+    fn set_sensors(&mut self, sysfs: &Path, sensors: Vec<config::FanSensor>) {
+        let prev = std::mem::take(&mut self.adaptive.sensors);
+        self.adaptive.sensors = sensors
+            .iter()
+            .map(|sensor| {
+                let mut next = adaptive::Sensor::new(sysfs, sensor);
+                if let Some(old) = prev.iter().find(|old| old.source() == &sensor.source) {
+                    next.carry_smoothing(old);
+                }
+                next
+            })
+            .collect();
+        self.adaptive.targets = [None; 2];
+    }
+
+    fn reset_sensors(&mut self, sysfs: &Path) {
+        let configured = self.configured.sensors.clone();
+        self.set_sensors(sysfs, configured);
+    }
+
     /// What `fan`'s table should hold.
     fn want(&self, fan: Fan, advanced: bool) -> Curve {
         if !advanced {
@@ -637,6 +657,9 @@ impl Service {
                 report(self.put_fan_curve(fan, curve));
             }
         }
+        if let Some(sensors) = fans.sensors {
+            report(self.put_fan_sensors(sensors));
+        }
         if let Some(on) = fans.adaptive {
             report(self.put_adaptive_fans(on));
         }
@@ -862,6 +885,14 @@ impl Service {
         let fans = self.fans.as_mut().ok_or_else(no_curves)?;
         fans.active[fan as usize] = curve;
         fans.adaptive.targets[fan as usize] = None;
+        self.adapt()?;
+        self.sync_curves()
+    }
+
+    pub fn put_fan_sensors(&mut self, sensors: Vec<config::FanSensor>) -> fdo::Result<()> {
+        let sysfs = self.ec.sysfs().to_path_buf();
+        let fans = self.fans.as_mut().ok_or_else(no_curves)?;
+        fans.set_sensors(&sysfs, sensors);
         self.adapt()?;
         self.sync_curves()
     }
@@ -1706,6 +1737,14 @@ impl Service {
             gpu_curve: curve(Fan::Gpu),
             adaptive_fans: self.fans.as_ref().map(|fans| fans.adaptive.on),
             gpu_fan_follows_cpu: self.fans.as_ref().map(|fans| fans.adaptive.gpu_follows_cpu),
+            fan_sensors: self.fans.as_ref().map(|fans| {
+                fans.adaptive
+                    .sensors
+                    .iter()
+                    .map(|sensor| sensor.to_status(ec.sysfs()))
+                    .collect()
+            }),
+            available_sensors: self.fans.as_ref().map(|_| adaptive::available(ec.sysfs())),
             auto_cooler_boost: boost.map(|boost| boost.auto),
             cooler_boost_cpu_c: boost.map(|boost| boost.cpu_c),
             cooler_boost_gpu_c: boost.map(|boost| boost.gpu_c),
@@ -1856,6 +1895,32 @@ impl Service {
         self.adapt()?;
         self.sync_curves()?;
         self.remember(|changes| *changes.fans.curve(fan) = None)
+    }
+
+    pub fn set_fan_sensors(&mut self, sensors: &str) -> fdo::Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Read {
+            #[serde(default)]
+            sensors: Vec<config::FanSensor>,
+        }
+        let Read { sensors } = toml::from_str(sensors)
+            .map_err(|err| fdo::Error::InvalidArgs(format!("fan sensors: {err}")))?;
+        self.put_fan_sensors(sensors.clone())?;
+        self.remember(|changes| {
+            changes.fans.sensors = (!sensors.is_empty()).then_some(sensors);
+        })
+    }
+
+    pub fn reset_fan_sensors(&mut self) -> fdo::Result<()> {
+        let sysfs = self.ec.sysfs().to_path_buf();
+        self.fans
+            .as_mut()
+            .ok_or_else(no_curves)?
+            .reset_sensors(&sysfs);
+        self.adapt()?;
+        self.sync_curves()?;
+        self.remember(|changes| changes.fans.sensors = None)
     }
 
     /// Whether advanced is adaptive; off, the EC steps through the curves
@@ -2787,6 +2852,71 @@ mod tests {
         service.adapt().unwrap();
         assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 46));
         assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 46));
+    }
+
+    #[test]
+    fn set_and_reset_fan_sensors_over_dbus_and_persists_in_config() {
+        let sysfs = alpha17("17KKIMS1.115");
+        set_temp(sysfs.path(), Fan::Cpu, 20);
+        set_temp(sysfs.path(), Fan::Gpu, 20);
+        let tz = sysfs.path().join("class/thermal/thermal_zone3");
+        fs::create_dir_all(&tz).unwrap();
+        fs::write(tz.join("type"), "SEN3\n").unwrap();
+        fs::write(tz.join("temp"), "51000\n").unwrap();
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut service = service_with(sysfs.path(), true);
+        service.keep_changes(
+            state::File::new(state_dir.path(), "settings.toml"),
+            config::Changes::default(),
+        );
+        service.set_fan_mode("advanced").unwrap();
+        assert_eq!(service.status().fan_sensors.as_deref(), Some(&[][..]));
+        assert_eq!(
+            service.status().available_sensors,
+            Some(vec![ryukaze_core::AvailableSensor {
+                kind: "thermal_zone".into(),
+                name: "SEN3".into(),
+                label: String::new(),
+                temp_c: 51,
+            }])
+        );
+
+        let toml = "[[sensors]]\nthermal_zone = \"SEN3\"\ntemps = [42, 45, 48, 51, 55, 60]\nspeeds = [0, 0, 30, 38, 46, 55, 70]\n";
+        service.set_fan_sensors(toml).unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 46));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 46));
+        let reported = service.status().fan_sensors.unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].name, "SEN3");
+        assert_eq!(reported[0].temp_c, 51);
+        assert!(
+            service
+                .read_config()
+                .unwrap()
+                .contains("thermal_zone = \"SEN3\"")
+        );
+
+        let mut restarted = service_with(sysfs.path(), true);
+        restarted.keep_changes(
+            state::File::new(state_dir.path(), "settings.toml"),
+            config::Changes::default(),
+        );
+        assert_eq!(restarted.status().fan_sensors.unwrap().len(), 1);
+
+        service.set_fan_sensors("").unwrap();
+        assert!(service.status().fan_sensors.unwrap().is_empty());
+        assert!(!service.read_config().unwrap().contains("SEN3"));
+
+        service.set_fan_sensors(toml).unwrap();
+        service.reset_fan_sensors().unwrap();
+        assert!(service.status().fan_sensors.unwrap().is_empty());
+
+        assert!(
+            service
+                .set_fan_sensors("[[sensors]]\nunknown = 1\n")
+                .is_err()
+        );
     }
 
     #[test]

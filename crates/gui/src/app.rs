@@ -48,6 +48,33 @@ const COPIED_FOR: Duration = Duration::from_secs(4);
 /// Between cells of a grid.
 const CELL_GAP: f32 = 8.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurveTarget {
+    #[default]
+    Cpu,
+    Gpu,
+    Sensor(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorFans {
+    Both,
+    Cpu,
+    Gpu,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorOption {
+    sensor: ryukaze_core::AvailableSensor,
+    label: String,
+}
+
+impl std::fmt::Display for SensorOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 pub struct App {
     session: bool,
     /// Over a made-up laptop: no daemon, no tray (see demo.rs).
@@ -69,8 +96,7 @@ pub struct App {
     /// The window while it's open; without it the app lives in the tray.
     window: Option<window::Id>,
     tray: Option<tray::Handle>,
-    /// Whose curve the editor shows.
-    curve_fan: Fan,
+    curve_target: CurveTarget,
     /// The curve while a dot is dragged, set on release.
     curve_draft: Option<Curve>,
     /// The settings went to the clipboard since the last change.
@@ -135,7 +161,10 @@ pub enum Message {
     Show,
     WindowClosed(window::Id),
     Quit,
-    CurveFan(Fan),
+    CurveTarget(CurveTarget),
+    AddFanSensor(SensorOption),
+    RemoveFanSensor(usize),
+    SensorFans(usize, SensorFans),
     CurveDragged(Curve),
     CurveReleased,
     CurveReset,
@@ -200,7 +229,7 @@ impl App {
             dark: false,
             window: None,
             tray: None,
-            curve_fan: Fan::Cpu,
+            curve_target: CurveTarget::Cpu,
             curve_draft: None,
             copied: false,
             lights: None,
@@ -242,6 +271,12 @@ impl App {
             && let Some(Ok(status)) = &mut self.status
         {
             if crate::demo::apply(status, &message) {
+                if matches!(message, Message::AdaptiveFans(false))
+                    && matches!(self.curve_target, CurveTarget::Sensor(_))
+                {
+                    self.curve_target = CurveTarget::Cpu;
+                    self.curve_draft = None;
+                }
                 return Task::none();
             }
             match message {
@@ -322,6 +357,7 @@ impl App {
                 }
                 let before = self.shown_lights();
                 self.status = Some(*status);
+                self.clamp_curve_target();
                 let follow = self.follow_keyboard(before);
                 let keep = self.keep_preview();
                 Task::batch([follow, keep, self.show_in_tray()])
@@ -442,10 +478,53 @@ impl App {
                 self.quitting = true;
                 back
             }
-            Message::CurveFan(fan) => {
-                self.curve_fan = fan;
+            Message::CurveTarget(target) => {
+                self.curve_target = target;
                 self.curve_draft = None;
                 Task::none()
+            }
+            Message::AddFanSensor(option) => {
+                let sensor = ryukaze_core::FanSensor {
+                    kind: option.sensor.kind,
+                    name: option.sensor.name,
+                    label: option.sensor.label,
+                    fans: vec!["cpu".into(), "gpu".into()],
+                    temps: vec![45, 50, 55, 60, 65, 70],
+                    speeds: vec![0, 0, 30, 40, 55, 70, 85],
+                    temp_c: option.sensor.temp_c,
+                };
+                if let Some(Ok(status)) = &mut self.status {
+                    let list = status.fan_sensors.get_or_insert_with(Vec::new);
+                    let index = list.len();
+                    list.push(sensor);
+                    self.curve_target = CurveTarget::Sensor(index);
+                    self.curve_draft = None;
+                }
+                self.send_fan_sensors()
+            }
+            Message::RemoveFanSensor(index) => {
+                if let Some(Ok(status)) = &mut self.status
+                    && let Some(list) = &mut status.fan_sensors
+                    && index < list.len()
+                {
+                    list.remove(index);
+                }
+                self.curve_draft = None;
+                self.clamp_curve_target();
+                self.send_fan_sensors()
+            }
+            Message::SensorFans(index, target) => {
+                if let Some(Ok(status)) = &mut self.status
+                    && let Some(list) = &mut status.fan_sensors
+                    && let Some(sensor) = list.get_mut(index)
+                {
+                    sensor.fans = match target {
+                        SensorFans::Both => vec!["cpu".into(), "gpu".into()],
+                        SensorFans::Cpu => vec!["cpu".into()],
+                        SensorFans::Gpu => vec!["gpu".into()],
+                    };
+                }
+                self.send_fan_sensors()
             }
             Message::CurveDragged(curve) => {
                 self.curve_draft = Some(curve);
@@ -453,24 +532,69 @@ impl App {
                 Task::none()
             }
             Message::CurveReleased => match self.curve_draft.take() {
-                Some(curve) => {
-                    // Shown until the daemon's status has it.
-                    self.set_curve_in_status(curve);
-                    let fan = self.curve_fan.to_string();
-                    self.call(move |client| async move {
-                        client
-                            .set_fan_curve(&fan, &curve.temps, &curve.speeds)
-                            .await
-                    })
-                }
+                Some(curve) => match self.curve_target {
+                    CurveTarget::Cpu => {
+                        self.set_curve_in_status(curve);
+                        self.call(move |client| async move {
+                            client
+                                .set_fan_curve("cpu", &curve.temps, &curve.speeds)
+                                .await
+                        })
+                    }
+                    CurveTarget::Gpu => {
+                        self.set_curve_in_status(curve);
+                        self.call(move |client| async move {
+                            client
+                                .set_fan_curve("gpu", &curve.temps, &curve.speeds)
+                                .await
+                        })
+                    }
+                    CurveTarget::Sensor(_) => {
+                        self.set_curve_in_status(curve);
+                        self.send_fan_sensors()
+                    }
+                },
                 None => Task::none(),
             },
             Message::CurveReset => {
                 self.copied = false;
-                let fan = self.curve_fan.to_string();
-                self.call(move |client| async move { client.reset_fan_curve(&fan).await })
+                self.curve_draft = None;
+                match self.curve_target {
+                    CurveTarget::Cpu => {
+                        if self.demo
+                            && let Some(Ok(status)) = &mut self.status
+                        {
+                            status.cpu_curve = crate::demo::status().cpu_curve;
+                            return Task::none();
+                        }
+                        self.call(|client| async move { client.reset_fan_curve("cpu").await })
+                    }
+                    CurveTarget::Gpu => {
+                        if self.demo
+                            && let Some(Ok(status)) = &mut self.status
+                        {
+                            status.gpu_curve = crate::demo::status().gpu_curve;
+                            return Task::none();
+                        }
+                        self.call(|client| async move { client.reset_fan_curve("gpu").await })
+                    }
+                    CurveTarget::Sensor(_) => {
+                        if self.demo
+                            && let Some(Ok(status)) = &mut self.status
+                        {
+                            status.fan_sensors = crate::demo::status().fan_sensors;
+                            self.clamp_curve_target();
+                            return Task::none();
+                        }
+                        self.call(|client| async move { client.reset_fan_sensors().await })
+                    }
+                }
             }
             Message::AdaptiveFans(on) => {
+                if !on && matches!(self.curve_target, CurveTarget::Sensor(_)) {
+                    self.curve_target = CurveTarget::Cpu;
+                    self.curve_draft = None;
+                }
                 self.call(move |client| async move { client.set_adaptive_fans(on).await })
             }
             Message::Webcam(on) => {
@@ -730,12 +854,58 @@ impl App {
 
     fn set_curve_in_status(&mut self, curve: Curve) {
         if let Some(Ok(status)) = &mut self.status {
-            let slot = match self.curve_fan {
-                Fan::Cpu => &mut status.cpu_curve,
-                Fan::Gpu => &mut status.gpu_curve,
-            };
-            *slot = Some((curve.temps.to_vec(), curve.speeds.to_vec()));
+            match self.curve_target {
+                CurveTarget::Cpu => {
+                    status.cpu_curve = Some((curve.temps.to_vec(), curve.speeds.to_vec()));
+                }
+                CurveTarget::Gpu => {
+                    status.gpu_curve = Some((curve.temps.to_vec(), curve.speeds.to_vec()));
+                }
+                CurveTarget::Sensor(index) => {
+                    if let Some(sensor) = status
+                        .fan_sensors
+                        .as_mut()
+                        .and_then(|list| list.get_mut(index))
+                    {
+                        sensor.temps = curve.temps.to_vec();
+                        sensor.speeds = curve.speeds.to_vec();
+                    }
+                }
+            }
         }
+    }
+
+    fn clamp_curve_target(&mut self) {
+        let CurveTarget::Sensor(index) = self.curve_target else {
+            return;
+        };
+        let len = match &self.status {
+            Some(Ok(status)) if status.adaptive_fans.unwrap_or(false) => {
+                status.fan_sensors.as_ref().map_or(0, Vec::len)
+            }
+            _ => 0,
+        };
+        if len == 0 {
+            self.curve_target = CurveTarget::Cpu;
+        } else if index >= len {
+            self.curve_target = CurveTarget::Sensor(len - 1);
+        }
+    }
+
+    fn send_fan_sensors(&mut self) -> Task<Message> {
+        let sensors = match &self.status {
+            Some(Ok(status)) => status.fan_sensors.as_deref().unwrap_or_default(),
+            _ => return Task::none(),
+        };
+        let toml = match fan_sensors_toml(sensors) {
+            Ok(toml) => toml,
+            Err(err) => {
+                self.error = Some(err);
+                return Task::none();
+            }
+        };
+        self.copied = false;
+        self.call(move |client| async move { client.set_fan_sensors(&toml).await })
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -799,28 +969,77 @@ impl App {
         }
     }
 
-    /// Advanced's curves, one fan at a time: a step graph to drag, and a
-    /// way back to the config's.
     fn curve_editor<'a>(&'a self, status: &'a Status) -> Option<Element<'a, Message>> {
-        let (_, reported) = curves(status)
-            .into_iter()
-            .find(|&(fan, _)| fan == self.curve_fan)?;
+        let adaptive = status.adaptive_fans.unwrap_or(false);
+        let sensors = if adaptive {
+            status.fan_sensors.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        };
+        let target = match self.curve_target {
+            CurveTarget::Sensor(i) if i < sensors.len() => CurveTarget::Sensor(i),
+            CurveTarget::Gpu => CurveTarget::Gpu,
+            _ => CurveTarget::Cpu,
+        };
+        let fan_curves = curves(status);
+        let (reported, now) = match target {
+            CurveTarget::Cpu => {
+                let (_, curve) = fan_curves.iter().find(|&&(fan, _)| fan == Fan::Cpu)?;
+                (*curve, status.cpu_temp.zip(status.cpu_fan))
+            }
+            CurveTarget::Gpu => {
+                let (_, curve) = fan_curves.iter().find(|&&(fan, _)| fan == Fan::Gpu)?;
+                (*curve, status.gpu_temp.zip(status.gpu_fan))
+            }
+            CurveTarget::Sensor(i) => {
+                let sensor = &sensors[i];
+                let curve = Curve::new(&sensor.temps, &sensor.speeds).ok()?;
+                let duty = sensor_duty(status, &sensor.fans);
+                let now = sensor
+                    .temp()
+                    .filter(|temp| (0..=255).contains(temp))
+                    .map(|temp| temp as u8)
+                    .zip(duty);
+                (curve, now)
+            }
+        };
         let curve = self.curve_draft.unwrap_or(reported);
-        let now = match self.curve_fan {
-            Fan::Cpu => status.cpu_temp.zip(status.cpu_fan),
-            Fan::Gpu => status.gpu_temp.zip(status.gpu_fan),
+
+        let tab = |label: String, this: CurveTarget| -> Element<'a, Message> {
+            let chosen = target == this;
+            button(text(label).size(14))
+                .on_press_maybe((!chosen).then_some(Message::CurveTarget(this)))
+                .padding([5, 12])
+                .hover(theme::segment(chosen))
         };
 
-        let tabs = container(choices(
-            Fan::ALL
-                .map(|fan| (fan.to_string().to_uppercase(), Message::CurveFan(fan)))
-                .into(),
-            Fan::ALL.iter().position(|&fan| fan == self.curve_fan),
-            Fan::ALL.len(),
-            true,
-        ))
-        .width(152);
-        let adaptive = status.adaptive_fans.unwrap_or(false);
+        let mut tabs = row![
+            tab("CPU".into(), CurveTarget::Cpu),
+            tab("GPU".into(), CurveTarget::Gpu),
+        ]
+        .spacing(6);
+        for (i, sensor) in sensors.iter().enumerate() {
+            let label = match sensor.temp() {
+                Some(temp) => format!("{} · {temp}°C", sensor.title()),
+                None => sensor.title(),
+            };
+            tabs = tabs.push(tab(label, CurveTarget::Sensor(i)));
+        }
+        if adaptive {
+            let options = sensor_options(status);
+            if !options.is_empty() {
+                tabs = tabs.push(anim::dropdown(
+                    pick_list(options, None::<SensorOption>, Message::AddFanSensor)
+                        .placeholder("+ Sensor")
+                        .text_size(14)
+                        .padding([5, 10])
+                        .width(Length::Shrink),
+                    theme::pick,
+                    theme::menu,
+                ));
+            }
+        }
+
         let graph = canvas(crate::curve::Editor {
             curve,
             now,
@@ -836,7 +1055,35 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let mut editor = column![tabs, graph, actions].spacing(10);
+        let mut editor = column![tabs.wrap().vertical_spacing(6), graph].spacing(10);
+        if let CurveTarget::Sensor(i) = target {
+            let current = sensor_fans_kind(&sensors[i].fans);
+            let mut drives = row![text("Drives").size(14).style(theme::muted)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            for (kind, label) in [
+                (SensorFans::Both, "Both fans"),
+                (SensorFans::Cpu, "CPU fan"),
+                (SensorFans::Gpu, "GPU fan"),
+            ] {
+                let chosen = current == kind;
+                drives = drives.push(
+                    button(text(label).size(14))
+                        .on_press_maybe((!chosen).then_some(Message::SensorFans(i, kind)))
+                        .padding([4, 10])
+                        .hover(theme::segment(chosen)),
+                );
+            }
+            editor = editor.push(
+                row![
+                    container(drives.wrap().vertical_spacing(6)).width(Length::Fill),
+                    small_button("Remove", Message::RemoveFanSensor(i)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        editor = editor.push(actions);
         editor = editor.push(switch("Adaptive", adaptive, Message::AdaptiveFans));
         if adaptive && let Some(on) = status.gpu_fan_follows_cpu {
             editor = editor.push(switch("GPU fan helps the CPU", on, Message::GpuFollowsCpu));
@@ -1337,7 +1584,7 @@ fn kept_hint(status: &Status) -> String {
             "fn_key" => "the Fn key",
             "usb_share" => "USB Power Share",
             "local_dimming" => "local dimming",
-            "fans.cpu" | "fans.gpu" => "fan curves",
+            "fans.cpu" | "fans.gpu" | "fans.sensors" => "fan curves",
             "fans.adaptive" => "adaptive fans",
             "fans.gpu_follows_cpu" => "the GPU fan's help",
             "cooler_boost.auto" => "cooler boost when hot",
@@ -1698,6 +1945,117 @@ fn curves(status: &Status) -> Vec<(Fan, Curve)> {
         .collect()
 }
 
+fn sensor_duty(status: &Status, fans: &[String]) -> Option<u8> {
+    let mut duty: Option<u8> = None;
+    if fans.iter().any(|fan| fan == "cpu")
+        && let Some(cpu) = status.cpu_fan
+    {
+        duty = Some(duty.map_or(cpu, |cur| cur.max(cpu)));
+    }
+    if fans.iter().any(|fan| fan == "gpu")
+        && let Some(gpu) = status.gpu_fan
+    {
+        duty = Some(duty.map_or(gpu, |cur| cur.max(gpu)));
+    }
+    duty
+}
+
+fn sensor_fans_kind(fans: &[String]) -> SensorFans {
+    let cpu = fans.iter().any(|fan| fan == "cpu");
+    let gpu = fans.iter().any(|fan| fan == "gpu");
+    match (cpu, gpu) {
+        (true, false) => SensorFans::Cpu,
+        (false, true) => SensorFans::Gpu,
+        _ => SensorFans::Both,
+    }
+}
+
+fn sensor_options(status: &Status) -> Vec<SensorOption> {
+    let available = status.available_sensors.as_deref().unwrap_or_default();
+    let active = status.fan_sensors.as_deref().unwrap_or_default();
+    let remaining: Vec<&ryukaze_core::AvailableSensor> = available
+        .iter()
+        .filter(|cand| {
+            !active
+                .iter()
+                .any(|cur| cur.same_source(&cand.kind, &cand.name, &cand.label))
+        })
+        .collect();
+    remaining
+        .iter()
+        .map(|cand| {
+            let title = cand.title();
+            let duplicate = remaining
+                .iter()
+                .filter(|other| other.title() == title)
+                .count()
+                > 1;
+            let name = if duplicate {
+                format!("{title} ({})", cand.kind)
+            } else {
+                title
+            };
+            let label = match cand.temp() {
+                Some(temp) => format!("{name} · {temp}°C"),
+                None => name,
+            };
+            SensorOption {
+                sensor: (*cand).clone(),
+                label,
+            }
+        })
+        .collect()
+}
+
+fn fan_sensors_toml(sensors: &[ryukaze_core::FanSensor]) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct List<'a> {
+        sensors: Vec<Entry<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Entry<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thermal_zone: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hwmon: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fans: Option<&'a [String]>,
+        temps: &'a [u8],
+        speeds: &'a [u8],
+    }
+    if sensors.is_empty() {
+        return Ok(String::new());
+    }
+    let entries = sensors
+        .iter()
+        .map(|sensor| {
+            let (thermal_zone, hwmon, label) = if sensor.kind == "thermal_zone" {
+                (Some(sensor.name.as_str()), None, None)
+            } else {
+                (
+                    None,
+                    Some(sensor.name.as_str()),
+                    (!sensor.label.is_empty()).then_some(sensor.label.as_str()),
+                )
+            };
+            let both = sensor.fans.len() == 2
+                && sensor.fans.iter().any(|fan| fan == "cpu")
+                && sensor.fans.iter().any(|fan| fan == "gpu");
+            Entry {
+                thermal_zone,
+                hwmon,
+                label,
+                fans: (!both).then_some(sensor.fans.as_slice()),
+                temps: &sensor.temps,
+                speeds: &sensor.speeds,
+            }
+        })
+        .collect();
+    toml::to_string(&List { sensors: entries }).map_err(|err| err.to_string())
+}
+
 pub fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -1725,7 +2083,7 @@ mod tests {
             dark: false,
             window: None,
             tray: None,
-            curve_fan: Fan::Cpu,
+            curve_target: CurveTarget::Cpu,
             curve_draft: None,
             copied: false,
             lights: None,
@@ -2637,8 +2995,92 @@ mod tests {
         let messages = clicks(&on(Page::Cooling, advanced()), &["GPU", "Reset"]);
         assert!(matches!(
             &messages[..],
-            [Message::CurveFan(Fan::Gpu), Message::CurveReset]
+            [Message::CurveTarget(CurveTarget::Gpu), Message::CurveReset]
         ));
+    }
+
+    #[test]
+    fn edits_extra_fan_sensor_curves() {
+        let mut status = advanced();
+        status.fan_sensors = Some(vec![ryukaze_core::FanSensor {
+            kind: "thermal_zone".into(),
+            name: "SEN3".into(),
+            label: String::new(),
+            fans: vec!["cpu".into(), "gpu".into()],
+            temps: vec![40, 43, 46, 49, 53, 58],
+            speeds: vec![0, 0, 32, 40, 48, 58, 72],
+            temp_c: 45,
+        }]);
+        status.available_sensors = Some(vec![
+            ryukaze_core::AvailableSensor {
+                kind: "thermal_zone".into(),
+                name: "SEN3".into(),
+                label: String::new(),
+                temp_c: 45,
+            },
+            ryukaze_core::AvailableSensor {
+                kind: "hwmon".into(),
+                name: "spd5118".into(),
+                label: String::new(),
+                temp_c: 53,
+            },
+        ]);
+
+        let mut app = on(Page::Cooling, status.clone());
+        let messages = clicks(&app, &["SEN3 · 45°C"]);
+        assert!(matches!(
+            &messages[..],
+            [Message::CurveTarget(CurveTarget::Sensor(0))]
+        ));
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(tall(&app).find("Both fans").is_ok());
+        assert!(tall(&app).find("Remove").is_ok());
+
+        let messages = clicks(&app, &["CPU fan"]);
+        assert!(matches!(
+            &messages[..],
+            [Message::SensorFans(0, SensorFans::Cpu)]
+        ));
+        for message in messages {
+            let _ = app.update(message);
+        }
+        let curve = Curve::new(&[40, 43, 46, 49, 53, 58], &[0, 0, 35, 42, 50, 60, 75]).unwrap();
+        let _ = app.update(Message::CurveDragged(curve));
+        let _ = app.update(Message::CurveReleased);
+        let Some(Ok(now)) = &app.status else {
+            panic!("no status");
+        };
+        let sensors = now.fan_sensors.as_deref().unwrap();
+        assert_eq!(sensors[0].fans, vec!["cpu"]);
+        assert_eq!(sensors[0].speeds, curve.speeds);
+
+        let options = sensor_options(now);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].label, "spd5118 · 53°C");
+        let _ = app.update(Message::AddFanSensor(options[0].clone()));
+        assert_eq!(app.curve_target, CurveTarget::Sensor(1));
+
+        let messages = clicks(&app, &["Remove"]);
+        assert!(matches!(&messages[..], [Message::RemoveFanSensor(1)]));
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.curve_target, CurveTarget::Sensor(0));
+
+        let _ = app.update(Message::AdaptiveFans(false));
+        assert_eq!(app.curve_target, CurveTarget::Cpu);
+
+        let stepping = on(
+            Page::Cooling,
+            Status {
+                adaptive_fans: Some(false),
+                ..status
+            },
+        );
+        assert!(tall(&stepping).find("SEN3 · 45°C").is_err());
+        assert!(tall(&stepping).find("+ Sensor").is_err());
     }
 
     #[test]

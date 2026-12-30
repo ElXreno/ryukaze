@@ -173,6 +173,15 @@ panic_c = 90
 [fans.cpu]
 temps = [55, 62, 69, 76, 83, 90]
 speeds = [0, 30, 35, 40, 50, 60, 100]
+
+# Extra sensors in adaptive mode: a kernel thermal_zone type, or an hwmon
+# name (and optional temp*_label). Each fan runs at the highest speed asked
+# for across its own curve and every sensor targeting it (`fans` defaults
+# to `["cpu", "gpu"]`).
+[[fans.sensors]]
+thermal_zone = "SEN3"
+temps = [42, 45, 48, 51, 55, 60]
+speeds = [0, 0, 30, 38, 46, 55, 70]
 ```
 
 The daemon learns about the adapter from kernel uevents, and applies

@@ -697,23 +697,47 @@ impl fmt::Display for SensorSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(try_from = "RawFanSensor")]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "RawFanSensor", into = "RawFanSensor")]
 pub struct FanSensor {
     pub source: SensorSource,
     pub fans: Vec<Fan>,
     pub curve: Curve,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawFanSensor {
+    #[serde(skip_serializing_if = "Option::is_none")]
     thermal_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hwmon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fans: Option<Vec<String>>,
     temps: Vec<u8>,
     speeds: Vec<u8>,
+}
+
+impl From<FanSensor> for RawFanSensor {
+    fn from(sensor: FanSensor) -> Self {
+        let (thermal_zone, hwmon, label) = match sensor.source {
+            SensorSource::ThermalZone(tz) => (Some(tz), None, None),
+            SensorSource::Hwmon { name, label } => (None, Some(name), label),
+        };
+        let all_fans = sensor.fans.len() == Fan::ALL.len()
+            && Fan::ALL.iter().all(|fan| sensor.fans.contains(fan));
+        let fans = (!all_fans).then(|| sensor.fans.iter().map(ToString::to_string).collect());
+        Self {
+            thermal_zone,
+            hwmon,
+            label,
+            fans,
+            temps: sensor.curve.temps.to_vec(),
+            speeds: sensor.curve.speeds.to_vec(),
+        }
+    }
 }
 
 impl TryFrom<RawFanSensor> for FanSensor {
@@ -896,6 +920,8 @@ pub struct FanChanges {
     pub adaptive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_follows_cpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<Vec<FanSensor>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -956,6 +982,7 @@ impl Changes {
                 gpu: fans.gpu,
                 adaptive: has("fans.adaptive").then_some(fans.adaptive),
                 gpu_follows_cpu: has("fans.gpu_follows_cpu").then_some(fans.gpu_follows_cpu),
+                sensors: has("fans.sensors").then(|| fans.sensors.clone()),
             },
             cooler_boost: BoostChanges {
                 auto: has("cooler_boost.auto").then_some(boost.auto),
@@ -1010,6 +1037,7 @@ impl Changes {
             ("fans.gpu", fans.gpu.is_some()),
             ("fans.adaptive", fans.adaptive.is_some()),
             ("fans.gpu_follows_cpu", fans.gpu_follows_cpu.is_some()),
+            ("fans.sensors", fans.sensors.is_some()),
             ("cooler_boost.auto", boost.auto.is_some()),
             ("cooler_boost.cpu_c", boost.cpu_c.is_some()),
             ("cooler_boost.gpu_c", boost.gpu_c.is_some()),
@@ -1109,6 +1137,7 @@ impl Changes {
                 gpu: unless(fans.gpu, &set.fans.gpu),
                 adaptive: unless(fans.adaptive, &set.fans.adaptive),
                 gpu_follows_cpu: unless(fans.gpu_follows_cpu, &set.fans.gpu_follows_cpu),
+                sensors: unless(fans.sensors, &set.fans.sensors),
             },
             cooler_boost: BoostChanges {
                 auto: unless(boost.auto, &set.cooler_boost.auto),
@@ -1967,6 +1996,11 @@ mod tests {
         );
         assert_eq!(config.fans.sensors[1].fans, vec![Fan::Cpu]);
         assert!(!config.fans.is_empty());
+        assert!(config.set.keys().contains(&"fans.sensors".to_owned()));
+
+        let written = toml::to_string(&config.set).unwrap();
+        let reparsed = load(&written).unwrap();
+        assert_eq!(reparsed.fans.sensors, config.fans.sensors);
 
         let base = "temps = [42, 45, 48, 51, 55, 60]\nspeeds = [0, 0, 30, 38, 46, 55, 70]\n";
         assert!(load(&format!("[[fans.sensors]]\n{base}")).is_err());

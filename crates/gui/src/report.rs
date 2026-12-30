@@ -14,14 +14,74 @@ use crate::app::{FAN_ORDER, SHIFT_ORDER, ordered};
 pub fn text(status: &Status) -> String {
     let advanced = status.fan_mode.as_deref() == Some("advanced");
     let adaptive = status.adaptive_fans == Some(true);
-    let groups = [
+    let mut cooling: Vec<(String, Option<String>)> = vec![
+        (
+            "CPU".into(),
+            sensor(status.cpu_temp, status.cpu_fan, status.cpu_rpm),
+        ),
+        (
+            "GPU".into(),
+            sensor(status.gpu_temp, status.gpu_fan, status.gpu_rpm),
+        ),
+        (
+            "Fans".into(),
+            choices(status.fan_mode.as_deref(), &status.fan_modes, FAN_ORDER),
+        ),
+        ("Cooler boost".into(), status.cooler_boost.map(on)),
+        (
+            "Cooler boost when hot".into(),
+            status.auto_cooler_boost.map(|auto| {
+                match status.cooler_boost_cpu_c.zip(status.cooler_boost_gpu_c) {
+                    Some((cpu, gpu)) if auto => format!("on, at {cpu}°C CPU or {gpu}°C GPU"),
+                    _ => on(auto),
+                }
+            }),
+        ),
+        (
+            "Adaptive".into(),
+            status.adaptive_fans.filter(|_| advanced).map(on),
+        ),
+        (
+            "GPU fan helps the CPU".into(),
+            status
+                .gpu_fan_follows_cpu
+                .filter(|_| advanced && adaptive)
+                .map(on),
+        ),
+        (
+            "CPU curve".into(),
+            status
+                .cpu_curve
+                .as_ref()
+                .filter(|_| advanced)
+                .map(|(temps, speeds)| curve(temps, speeds)),
+        ),
+        (
+            "GPU curve".into(),
+            status
+                .gpu_curve
+                .as_ref()
+                .filter(|_| advanced)
+                .map(|(temps, speeds)| curve(temps, speeds)),
+        ),
+    ];
+    if advanced && adaptive {
+        for extra in status.fan_sensors.iter().flatten() {
+            cooling.push((
+                format!("{} curve", extra.title()),
+                Some(fan_sensor_line(extra)),
+            ));
+        }
+    }
+
+    let groups: [Vec<(String, Option<String>)>; 6] = [
         vec![
             (
-                "Scenario",
+                "Scenario".into(),
                 choices(status.scenario.as_deref(), &status.scenarios, &[]),
             ),
             (
-                "Performance",
+                "Performance".into(),
                 choices(
                     status.shift_mode.as_deref(),
                     &status.shift_modes,
@@ -29,52 +89,10 @@ pub fn text(status: &Status) -> String {
                 ),
             ),
         ],
+        cooling,
         vec![
             (
-                "CPU",
-                sensor(status.cpu_temp, status.cpu_fan, status.cpu_rpm),
-            ),
-            (
-                "GPU",
-                sensor(status.gpu_temp, status.gpu_fan, status.gpu_rpm),
-            ),
-            (
-                "Fans",
-                choices(status.fan_mode.as_deref(), &status.fan_modes, FAN_ORDER),
-            ),
-            ("Cooler boost", status.cooler_boost.map(on)),
-            (
-                "Cooler boost when hot",
-                status.auto_cooler_boost.map(|auto| {
-                    match status.cooler_boost_cpu_c.zip(status.cooler_boost_gpu_c) {
-                        Some((cpu, gpu)) if auto => format!("on, at {cpu}°C CPU or {gpu}°C GPU"),
-                        _ => on(auto),
-                    }
-                }),
-            ),
-            (
-                "Adaptive",
-                status.adaptive_fans.filter(|_| advanced).map(on),
-            ),
-            (
-                "GPU fan helps the CPU",
-                status
-                    .gpu_fan_follows_cpu
-                    .filter(|_| advanced && adaptive)
-                    .map(on),
-            ),
-            (
-                "CPU curve",
-                status.cpu_curve.as_ref().filter(|_| advanced).map(curve),
-            ),
-            (
-                "GPU curve",
-                status.gpu_curve.as_ref().filter(|_| advanced).map(curve),
-            ),
-        ],
-        vec![
-            (
-                "Battery",
+                "Battery".into(),
                 status
                     .battery_level
                     .map(|level| match battery_doing(status) {
@@ -83,27 +101,27 @@ pub fn text(status: &Status) -> String {
                     }),
             ),
             (
-                "Battery health",
+                "Battery health".into(),
                 status.battery_health.map(|health| format!("{health}%")),
             ),
             (
-                "Charge limit",
+                "Charge limit".into(),
                 status
                     .charge_limit
                     .map(|limit| format!("{limit}%, {}", resumes(limit))),
             ),
-            ("Super battery", status.super_battery.map(on)),
+            ("Super battery".into(), status.super_battery.map(on)),
         ],
         vec![
-            ("Camera", status.webcam.map(on)),
+            ("Camera".into(), status.webcam.map(on)),
             (
-                "Fn key",
+                "Fn key".into(),
                 status.fn_key.as_ref().map(|side| format!("{side} of Win")),
             ),
-            ("Charge USB when off", status.usb_share.map(on)),
-            ("Local dimming", status.local_dimming.map(on)),
+            ("Charge USB when off".into(), status.usb_share.map(on)),
+            ("Local dimming".into(), status.local_dimming.map(on)),
             (
-                "Keyboard light",
+                "Keyboard light".into(),
                 choices(
                     status.keyboard_profile.as_deref(),
                     &status.keyboard_profiles,
@@ -113,7 +131,7 @@ pub fn text(status: &Status) -> String {
         ],
         vec![
             (
-                "Graphics",
+                "Graphics".into(),
                 status
                     .gpu_mode
                     .as_ref()
@@ -122,10 +140,10 @@ pub fn text(status: &Status) -> String {
                         _ => now.clone(),
                     }),
             ),
-            ("dGPU", dgpu_state(status)),
+            ("dGPU".into(), dgpu_state(status)),
         ],
         vec![(
-            "EC firmware",
+            "EC firmware".into(),
             status
                 .firmware
                 .as_ref()
@@ -136,7 +154,7 @@ pub fn text(status: &Status) -> String {
         )],
     ];
 
-    let groups: Vec<Vec<(&str, String)>> = groups
+    let groups: Vec<Vec<(String, String)>> = groups
         .into_iter()
         .map(|group| {
             group
@@ -325,7 +343,7 @@ fn sensor(temp: Option<u8>, fan: Option<u8>, rpm: Option<u16>) -> Option<String>
 
 /// A fan curve as its steps: the speed below the first temperature, then
 /// each speed from where it starts.
-fn curve((temps, speeds): &(Vec<u8>, Vec<u8>)) -> String {
+fn curve(temps: &[u8], speeds: &[u8]) -> String {
     let mut steps = speeds.iter().map(|speed| format!("{speed}%"));
     let first = steps.next().unwrap_or_default();
     std::iter::once(first)
@@ -336,6 +354,31 @@ fn curve((temps, speeds): &(Vec<u8>, Vec<u8>)) -> String {
         )
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn fan_sensor_line(sensor: &ryukaze_core::FanSensor) -> String {
+    let mut prefix = Vec::new();
+    if let Some(temp) = sensor.temp() {
+        prefix.push(format!("{temp}°C"));
+    }
+    let both = sensor.fans.len() == 2
+        && sensor.fans.iter().any(|fan| fan == "cpu")
+        && sensor.fans.iter().any(|fan| fan == "gpu");
+    if !both && !sensor.fans.is_empty() {
+        let fans = sensor
+            .fans
+            .iter()
+            .map(|fan| fan.to_uppercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        prefix.push(format!("{fans} fan"));
+    }
+    let steps = curve(&sensor.temps, &sensor.speeds);
+    if prefix.is_empty() {
+        steps
+    } else {
+        format!("{} · {steps}", prefix.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -431,6 +474,26 @@ EC firmware            17KKIMS1.115, 2023/04/21"
     fn the_curves_in_advanced() {
         let advanced = text(&Status {
             fan_mode: Some("advanced".into()),
+            fan_sensors: Some(vec![
+                ryukaze_core::FanSensor {
+                    kind: "thermal_zone".into(),
+                    name: "SEN3".into(),
+                    label: String::new(),
+                    fans: vec!["cpu".into(), "gpu".into()],
+                    temps: vec![40, 43, 46, 49, 53, 58],
+                    speeds: vec![0, 0, 32, 40, 48, 58, 72],
+                    temp_c: 45,
+                },
+                ryukaze_core::FanSensor {
+                    kind: "hwmon".into(),
+                    name: "spd5118".into(),
+                    label: String::new(),
+                    fans: vec!["cpu".into()],
+                    temps: vec![50, 55, 60, 65, 70, 75],
+                    speeds: vec![0, 0, 30, 40, 50, 60, 80],
+                    temp_c: 53,
+                },
+            ]),
             ..alpha17()
         });
         for line in [
@@ -439,12 +502,31 @@ EC firmware            17KKIMS1.115, 2023/04/21"
             "GPU fan helps the CPU  on",
             "CPU curve              0%, 30% at 55°C, 35% at 62°C, 40% at 69°C, 50% at 76°C, \
              60% at 83°C, 100% at 90°C",
+            "SEN3 curve             45°C · 0%, 0% at 40°C, 32% at 43°C, 40% at 46°C, 48% at 49°C, \
+             58% at 53°C, 72% at 58°C",
+            "spd5118 curve          53°C, CPU fan · 0%, 0% at 50°C, 30% at 55°C, 40% at 60°C, \
+             50% at 65°C, 60% at 70°C, 80% at 75°C",
         ] {
             assert!(
                 advanced.lines().any(|shown| shown == line),
                 "{line}\n{advanced}"
             );
         }
+        let stepping = text(&Status {
+            fan_mode: Some("advanced".into()),
+            adaptive_fans: Some(false),
+            fan_sensors: Some(vec![ryukaze_core::FanSensor {
+                kind: "thermal_zone".into(),
+                name: "SEN3".into(),
+                label: String::new(),
+                fans: vec!["cpu".into(), "gpu".into()],
+                temps: vec![40, 43, 46, 49, 53, 58],
+                speeds: vec![0, 0, 32, 40, 48, 58, 72],
+                temp_c: 45,
+            }]),
+            ..alpha17()
+        });
+        assert!(!stepping.contains("SEN3 curve"), "{stepping}");
     }
 
     #[test]

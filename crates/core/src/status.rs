@@ -3,6 +3,59 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zvariant::{Type, as_value::optional as opt};
 
+pub const UNKNOWN_TEMP: i16 = i16::MIN;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct FanSensor {
+    pub kind: String,
+    pub name: String,
+    pub label: String,
+    pub fans: Vec<String>,
+    pub temps: Vec<u8>,
+    pub speeds: Vec<u8>,
+    pub temp_c: i16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AvailableSensor {
+    pub kind: String,
+    pub name: String,
+    pub label: String,
+    pub temp_c: i16,
+}
+
+impl FanSensor {
+    pub fn title(&self) -> String {
+        sensor_title(&self.name, &self.label)
+    }
+
+    pub fn temp(&self) -> Option<i16> {
+        (self.temp_c >= -273).then_some(self.temp_c)
+    }
+
+    pub fn same_source(&self, kind: &str, name: &str, label: &str) -> bool {
+        self.kind == kind && self.name == name && self.label == label
+    }
+}
+
+impl AvailableSensor {
+    pub fn title(&self) -> String {
+        sensor_title(&self.name, &self.label)
+    }
+
+    pub fn temp(&self) -> Option<i16> {
+        (self.temp_c >= -273).then_some(self.temp_c)
+    }
+}
+
+fn sensor_title(name: &str, label: &str) -> String {
+    if label.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} · {label}")
+    }
+}
+
 /// What ryukazed reports in one call, as an `a{sv}` dictionary. A field is
 /// missing when the driver or this EC firmware doesn't expose it; clients
 /// ignore keys they don't know.
@@ -98,6 +151,12 @@ pub struct Status {
     /// While adaptive, the GPU fan runs at least at the CPU curve's speed.
     #[serde(skip_serializing_if = "Option::is_none", with = "opt")]
     pub gpu_fan_follows_cpu: Option<bool>,
+
+    #[serde(skip_serializing_if = "Option::is_none", with = "opt")]
+    pub fan_sensors: Option<Vec<FanSensor>>,
+
+    #[serde(skip_serializing_if = "Option::is_none", with = "opt")]
+    pub available_sensors: Option<Vec<AvailableSensor>>,
 
     /// ryukazed turns cooler boost on by itself when it gets hot.
     #[serde(skip_serializing_if = "Option::is_none", with = "opt")]
@@ -274,6 +333,21 @@ mod tests {
         let status = Status {
             shift_mode: Some("turbo".into()),
             charge_limit: Some(80),
+            fan_sensors: Some(vec![FanSensor {
+                kind: "thermal_zone".into(),
+                name: "SEN3".into(),
+                label: String::new(),
+                fans: vec!["cpu".into(), "gpu".into()],
+                temps: vec![40, 43, 46, 49, 53, 58],
+                speeds: vec![0, 0, 32, 40, 48, 58, 72],
+                temp_c: 45,
+            }]),
+            available_sensors: Some(vec![AvailableSensor {
+                kind: "hwmon".into(),
+                name: "nvme".into(),
+                label: "Composite".into(),
+                temp_c: 41,
+            }]),
             ..Status::default()
         };
         let bytes = to_bytes(Context::new_dbus(LE, 0), &status).unwrap();

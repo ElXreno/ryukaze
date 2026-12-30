@@ -24,7 +24,7 @@ mod status;
 pub mod steelseries;
 pub mod usb_share;
 
-pub use status::Status;
+pub use status::{AvailableSensor, FanSensor, Status, UNKNOWN_TEMP};
 
 /// ryukazed's well-known name on the system bus.
 pub const BUS_NAME: &str = "io.github.kontonkara.ryukaze";

@@ -16,11 +16,17 @@ where you set none; see the [config](config.md)), in one of two ways:
   isn't there to react. When ryukazed stops it hands the curves back to
   the EC. With `gpu_follows_cpu` (the default) the GPU fan runs at least as
   fast as the CPU's curve asks; otherwise it would stand still whenever the
-  dGPU sleeps, as the EC reads its temperature as 0.
+  dGPU sleeps, as the EC reads its temperature as 0. Extra `[[fans.sensors]]`
+  curves can also watch kernel `thermal_zone` or `hwmon` sensors (such as
+  chassis air, SSD or memory temperatures), smoothed the same way; each fan
+  runs at the highest speed asked for by its own curve and any sensor
+  targeting it.
 - **Stepping**: the curves go into the EC, which steps through them on its
   own temperatures.
 
 In the window, the curve editor shows under the fan modes while advanced
-is on (see [using ryukaze](usage.md#the-window)). The curves, the speeds and
+is on (see [using ryukaze](usage.md#the-window)); while adaptive is on,
+extra sensor curves appear beside CPU and GPU and new sensors can be added
+from the list of readable thermal zones and hwmon inputs. The curves, the speeds and
 the rpm live in the EC's RAM, which msi-ec doesn't cover: see the
 [hardware notes](hardware.md#the-ecs-ram) for where, and on which firmware.
