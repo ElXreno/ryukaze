@@ -138,6 +138,7 @@ struct Adaptive {
     gpu_follows_cpu: bool,
     smoothing: Smoothing,
     temps: [Smoothed; 2],
+    sensors: Vec<adaptive::Sensor>,
     /// The speeds the EC is held at, once worked out.
     targets: [Option<u8>; 2],
     last_tick: Option<Instant>,
@@ -158,6 +159,9 @@ impl Adaptive {
     /// Starts over: smoothing from the next reading, targets worked out anew.
     fn rest(&mut self) {
         self.temps = Default::default();
+        for sensor in &mut self.sensors {
+            sensor.rest();
+        }
         self.targets = [None; 2];
         self.last_tick = None;
     }
@@ -177,11 +181,17 @@ impl Fans {
             warn!("fan curves and rpm: EC RAM unreadable (ec_sys loaded? root?): {err}");
             return None;
         }
+        let sensors = configured
+            .sensors
+            .iter()
+            .map(|sensor| adaptive::Sensor::new(sysfs, sensor))
+            .collect();
         let adaptive = Adaptive {
             on: configured.adaptive,
             gpu_follows_cpu: configured.gpu_follows_cpu,
             smoothing: configured.smoothing,
             temps: Default::default(),
+            sensors,
             targets: [None; 2],
             last_tick: None,
             ticks: 0,
@@ -1514,6 +1524,14 @@ impl Service {
         {
             *gpu = Some(gpu.map_or(*cpu, |gpu| gpu.max(*cpu)));
         }
+        for sensor in &mut adaptive.sensors {
+            if let Some(speed) = sensor.speed(self.ec.sysfs(), dt, &adaptive.smoothing) {
+                for &fan in sensor.fans() {
+                    let slot = &mut wanted[fan as usize];
+                    *slot = Some(slot.map_or(speed, |cur| cur.max(speed)));
+                }
+            }
+        }
 
         let mut changed = false;
         for (target, wanted) in adaptive.targets.iter_mut().zip(wanted) {
@@ -2721,6 +2739,54 @@ mod tests {
         let before = ram(sysfs.path());
         service.adapt().unwrap();
         assert_eq!(ram(sysfs.path()), before);
+    }
+
+    #[test]
+    fn extra_sensor_raises_fans_when_case_is_hot_and_stays_quiet_when_cool() {
+        let sysfs = alpha17("17KKIMS1.115");
+        set_temp(sysfs.path(), Fan::Cpu, 20);
+        set_temp(sysfs.path(), Fan::Gpu, 20);
+        let tz = sysfs.path().join("class/thermal/thermal_zone3");
+        fs::create_dir_all(&tz).unwrap();
+        fs::write(tz.join("type"), "SEN3\n").unwrap();
+        fs::write(tz.join("temp"), "36000\n").unwrap();
+
+        let case_curve =
+            Curve::new(&[42, 45, 48, 51, 55, 60], &[0, 0, 30, 38, 46, 55, 70]).unwrap();
+        let curves = config::Fans {
+            cpu: Some(FanCurve(
+                Curve::new(&[55, 62, 69, 76, 83, 90], &[20, 20, 35, 44, 58, 75, 100]).unwrap(),
+            )),
+            gpu: Some(FanCurve(
+                Curve::new(&[52, 58, 64, 70, 76, 82], &[20, 20, 35, 44, 58, 75, 100]).unwrap(),
+            )),
+            adaptive: true,
+            gpu_follows_cpu: false,
+            sensors: vec![config::FanSensor {
+                source: config::SensorSource::ThermalZone("SEN3".into()),
+                fans: Fan::ALL.to_vec(),
+                curve: case_curve,
+            }],
+            ..config::Fans::default()
+        };
+        let ec = MsiEc::new(sysfs.path());
+        let firmware = ec.firmware().ok();
+        let fans = Fans::open(sysfs.path(), firmware.as_deref(), curves);
+        let mut service = Service::new(ec, fans, AutoBoost::default(), Vec::new());
+        service.dev = sysfs.path().join("dev");
+
+        service.set_fan_mode("advanced").unwrap();
+        service.adapt().unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 20));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 20));
+
+        fs::write(tz.join("temp"), "51000\n").unwrap();
+        service.set_fan_mode("auto").unwrap();
+        service.adapt().unwrap();
+        service.set_fan_mode("advanced").unwrap();
+        service.adapt().unwrap();
+        assert_eq!(table(sysfs.path(), Fan::Cpu), adaptive::hold(Fan::Cpu, 46));
+        assert_eq!(table(sysfs.path(), Fan::Gpu), adaptive::hold(Fan::Gpu, 46));
     }
 
     #[test]
