@@ -114,6 +114,7 @@ pub struct Service {
     /// The CPU's preference the profile applied last asked for, written
     /// again after power-profiles-daemon writes its own.
     epp: Option<String>,
+    super_battery: Option<bool>,
     /// Where the controller's hidraw node is.
     dev: PathBuf,
 }
@@ -324,6 +325,7 @@ impl Service {
             ppd_sync: true,
             ppd_resync: false,
             epp: None,
+            super_battery: None,
             dev: PathBuf::from("/dev"),
         }
     }
@@ -371,6 +373,7 @@ impl Service {
         for err in errors {
             warn!("{err}");
         }
+        self.super_battery = profile.super_battery;
         first.map_or(Ok(()), Err)
     }
 
@@ -463,6 +466,24 @@ impl Service {
         if let Err(err) = self.put_epp() {
             warn!("{err}; leaving it");
             self.epp = None;
+        }
+    }
+
+    fn keep_super_battery(&mut self) {
+        if self.asleep {
+            return;
+        }
+        let Some(want) = self.super_battery else {
+            return;
+        };
+        if let Err(err) = apply(
+            "super_battery",
+            want,
+            || self.ec.super_battery(),
+            |&on| self.ec.set_super_battery(on),
+        ) {
+            warn!("{err}; leaving it");
+            self.super_battery = None;
         }
     }
 
@@ -1351,6 +1372,7 @@ impl Service {
         self.auto_boost();
         self.watch_dgpu();
         self.name_bios_turbo();
+        self.keep_super_battery();
         self.keep_epp();
         adapted
     }
@@ -1455,6 +1477,7 @@ impl Service {
         for err in results.into_iter().flatten().filter_map(Result::err) {
             warn!("{err}");
         }
+        self.super_battery = snapshot.super_battery;
     }
 
     /// One step of the adaptive mode, every couple of seconds: in advanced,
@@ -1756,6 +1779,7 @@ impl Service {
     /// One of the shift modes in Status; Apex only on AC.
     pub fn set_shift_mode(&mut self, mode: &str) -> fdo::Result<()> {
         self.poke.notify_one();
+        self.super_battery = None;
         let modes = self
             .shift_modes_here()
             .map_err(|e| error("shift_mode", e))?;
@@ -2049,6 +2073,7 @@ impl Service {
 
     pub fn set_super_battery(&mut self, on: bool) -> fdo::Result<()> {
         self.poke.notify_one();
+        self.super_battery = None;
         apply(
             "super_battery",
             on,
@@ -2926,6 +2951,44 @@ mod tests {
         let own = Some(Epp::Named("balance_power".into()));
         service.apply_profile(&profile(own)).unwrap();
         assert_eq!(epp_now(sysfs.path()).as_deref(), Some("balance_power"));
+    }
+
+    #[test]
+    fn tick_puts_super_battery_back_after_ec_eco_flip() {
+        let sysfs = alpha17("17KKIMS1.115");
+        let mut service = service(sysfs.path());
+        service
+            .set_scenarios(
+                "[[scenarios]]\nname = \"silent\"\nshift_mode = \"eco\"\nsuper_battery = false\n\n[[scenarios]]\nname = \"free\"\nshift_mode = \"eco\"\n",
+            )
+            .unwrap();
+        let sb_path = sysfs.path().join("devices/platform/msi-ec/super_battery");
+
+        service.set_scenario("silent").unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+
+        service.set_super_battery(true).unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
+
+        service.set_scenario("free").unwrap();
+        fs::write(&sb_path, "off\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(false));
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
+
+        service.set_scenario("silent").unwrap();
+        fs::remove_file(&sb_path).unwrap();
+        service.tick().unwrap();
+        fs::write(&sb_path, "on\n").unwrap();
+        service.tick().unwrap();
+        assert_eq!(service.status().super_battery, Some(true));
     }
 
     /// The file whole, a key the daemon doesn't know of too, under what
